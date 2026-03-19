@@ -1,0 +1,328 @@
+import os
+import logging
+import requests
+import json
+import traceback
+import time
+from datetime import datetime
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from google.cloud import secretmanager
+import vertexai
+from vertexai.preview.generative_models import GenerativeModel
+
+# ============================================================================
+# CONFIGURATION & LOGGING
+# ============================================================================
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+PROJECT_ID = "slackbotprject"
+REGION = "us-central1"
+
+# ============================================================================
+# GOOGLE CLOUD SECRET MANAGER
+# ============================================================================
+def get_secret(secret_id, version="latest"):
+    """Retrieve a secret from Google Cloud Secret Manager"""
+    try:
+        client = secretmanager.SecretManagerServiceClient()
+        name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/{version}"
+        response = client.access_secret_version(name=name)
+        return response.payload.data.decode('UTF-8').strip()
+    except Exception as e:
+        logger.error(f"❌ Error accessing secret {secret_id}: {e}")
+        return None
+
+# Load secrets
+TELEGRAM_BOT_TOKEN = get_secret("telegram-bot-token", "2")
+GOOGLE_MAPS_API_KEY = get_secret("google-maps-api-key", "1")
+
+if not TELEGRAM_BOT_TOKEN or not GOOGLE_MAPS_API_KEY:
+    logger.critical("❌ Secrets not found!")
+    exit(1)
+
+logger.info("✅ Secrets loaded successfully")
+
+# ============================================================================
+# INITIALIZE GEMINI AI
+# ============================================================================
+try:
+    vertexai.init(project=PROJECT_ID, location=REGION)
+    gemini_model = GenerativeModel("gemini-2.5-flash-lite")
+    logger.info("✅ Gemini AI initialized successfully")
+    
+    # Test Gemini with a simple prompt
+    test_response = gemini_model.generate_content("Say 'Hello' in one word")
+    logger.info(f"✅ Gemini test successful: {test_response.text}")
+    
+except Exception as e:
+    logger.error(f"❌ Failed to initialize Gemini: {e}")
+    gemini_model = None
+
+# ============================================================================
+# GOOGLE PLACES API FUNCTIONS
+# ============================================================================
+def search_hotel_place_id(hotel_name):
+    """Search for a hotel's Place ID"""
+    try:
+        clean_name = hotel_name.strip()
+        query = f"{clean_name} Kakinada" if 'kakinada' not in clean_name.lower() else clean_name
+        
+        url = "https://places.googleapis.com/v1/places:searchText"
+        headers = {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': GOOGLE_MAPS_API_KEY,
+            'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.rating'
+        }
+        
+        response = requests.post(url, headers=headers, json={'textQuery': query}, timeout=10)
+        
+        if response.status_code != 200:
+            return None, None
+        
+        data = response.json()
+        if data.get('places') and len(data['places']) > 0:
+            place = data['places'][0]
+            return place.get('id'), place.get('displayName', {}).get('text', 'Unknown')
+        
+        return None, None
+    except Exception as e:
+        logger.error(f"❌ Error: {e}")
+        return None, None
+
+def get_hotel_review_summary(place_id):
+    """Get hotel details and reviews"""
+    try:
+        url = f"https://places.googleapis.com/v1/places/{place_id}"
+        headers = {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': GOOGLE_MAPS_API_KEY,
+            'X-Goog-FieldMask': 'displayName,formattedAddress,rating,userRatingCount,reviews'
+        }
+        
+        response = requests.get(url, headers=headers, timeout=10)
+        data = response.json()
+        
+        if data and 'error' not in data:
+            reviews_list = []
+            for review in data.get('reviews', [])[:8]:
+                author = review.get('authorAttribution', {}).get('displayName', 'Anonymous')
+                review_text = review.get('text', {})
+                if isinstance(review_text, dict):
+                    review_text = review_text.get('text', '')
+                
+                reviews_list.append({
+                    'author': author,
+                    'text': review_text,
+                    'rating': review.get('rating', 0),
+                    'time': review.get('relativePublishTimeDescription', 'recently')
+                })
+            
+            return {
+                'hotel_name': data.get('displayName', {}).get('text', 'Unknown'),
+                'address': data.get('formattedAddress', 'Unknown'),
+                'overall_rating': data.get('rating', 0),
+                'total_reviews': data.get('userRatingCount', 0),
+                'reviews': reviews_list
+            }
+        return None
+    except Exception as e:
+        logger.error(f"❌ Error: {e}")
+        return None
+
+# ============================================================================
+# GEMINI CHAT FUNCTION
+# ============================================================================
+async def get_gemini_response(user_message, user_name):
+    """Get a natural response from Gemini for ANY message"""
+    if not gemini_model:
+        return "😅 My AI brain is taking a nap. Try again in a moment!"
+    
+    prompt = f"""You are a friendly, helpful hotel assistant named 'Kakinada Hotel Bot'. You chat naturally with users.
+
+Current user: {user_name}
+Their message: "{user_message}"
+
+RULES:
+1. Be warm, friendly, and conversational
+2. Use emojis sometimes but not too many
+3. Keep responses concise (1-3 sentences usually)
+4. If they mention a hotel name, say "SEARCHING: [hotel name]" at the start of your response
+5. Otherwise, just chat normally
+
+Examples:
+- User: "hi" → You: "Hey there {user_name}! 👋 How's your day going?"
+- User: "how are you" → You: "I'm doing great! Just reading some hotel reviews. What about you?"
+- User: "tell me about Grand Kakinada" → You: "SEARCHING: Grand Kakinada"
+- User: "what's Royal Park like?" → You: "SEARCHING: Royal Park"
+- User: "thanks" → You: "You're welcome! Always happy to help 😊"
+
+Now respond naturally to: "{user_message}"
+"""
+    
+    try:
+        response = gemini_model.generate_content(
+            prompt,
+            generation_config={"temperature": 0.8, "max_output_tokens": 200}
+        )
+        return response.text.strip()
+    except Exception as e:
+        logger.error(f"❌ Gemini error: {e}")
+        return "😅 My brain had a little hiccup! Can you say that again?"
+
+# ============================================================================
+# HOTEL ANALYSIS FUNCTION
+# ============================================================================
+async def analyze_hotel(hotel_name):
+    """Get detailed hotel analysis"""
+    try:
+        # Search for hotel
+        place_id, found_name = search_hotel_place_id(hotel_name)
+        if not place_id:
+            return f"Hmm, I couldn't find '{hotel_name}' in Kakinada. 🤔 Want to try another name?"
+        
+        # Get reviews
+        summary = get_hotel_review_summary(place_id)
+        if not summary or not summary.get('reviews'):
+            address = summary['address'] if summary else 'Address not available'
+            return f"🏨 *{found_name}*\n📍 {address}\n\nI found the hotel but couldn't grab any recent reviews. 🤷"
+        
+        # Prepare reviews for Gemini's opinion
+        reviews_text = ""
+        for i, r in enumerate(summary['reviews'][:8], 1):
+            reviews_text += f"Review {i} (Rating: {r['rating']}★):\n\"{r['text']}\"\n\n"
+        
+        opinion_prompt = f"""You're a friendly hotel expert. Give your honest opinion about {summary['hotel_name']} based ONLY on these reviews.
+
+ADDRESS: {summary['address']}
+RATING: {summary['overall_rating']}/5 from {summary['total_reviews']} reviews
+
+REVIEWS:
+{reviews_text}
+
+Write a natural, helpful response that:
+- Starts with something like "I checked out {summary['hotel_name']} for you!"
+- Includes the complete address
+- Shares what guests LOVE (with specific examples)
+- Mentions what could be IMPROVED (with specific examples)
+- Gives YOUR personal opinion
+- Ends friendly
+
+Keep it conversational, like you're talking to a friend.
+"""
+        
+        opinion_response = gemini_model.generate_content(
+            opinion_prompt,
+            generation_config={"temperature": 0.7, "max_output_tokens": 600}
+        )
+        
+        return opinion_response.text if opinion_response.text else "I got the reviews but my brain is struggling to summarize. Try again?"
+        
+    except Exception as e:
+        logger.error(f"❌ Hotel analysis error: {e}")
+        return "😅 Oops! Something went wrong while analyzing that hotel. Mind trying again?"
+
+# ============================================================================
+# TELEGRAM HANDLERS
+# ============================================================================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Welcome message"""
+    user = update.effective_user
+    msg = (
+        f"👋 Hey {user.first_name}! I'm your AI hotel buddy!\n\n"
+        f"✨ *I can:*\n"
+        f"• Chat with you naturally (try saying hi!)\n"
+        f"• Find hotels in Kakinada and read real reviews\n"
+        f"• Give you my honest opinion\n\n"
+        f"Try asking me:\n"
+        f"• `hi`\n"
+        f"• `how are you`\n"
+        f"• `tell me about Grand Kakinada`\n"
+        f"• `what's Royal Park like?`\n\n"
+        f"I actually UNDERSTAND you! 🤖"
+    )
+    await update.message.reply_text(msg, parse_mode='Markdown')
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Help message"""
+    msg = (
+        "🤗 *Here's how I work:*\n\n"
+        "🗣️ *Just talk naturally!*\n"
+        "• Say `hi` - I'll greet you\n"
+        "• Ask `how are you` - I'll respond\n"
+        "• Say `thanks` - You're welcome!\n\n"
+        "🏨 *Ask about hotels:*\n"
+        "• `tell me about Grand Kakinada`\n"
+        "• `what's Royal Park like?`\n"
+        "• `is Svenska Design good?`\n\n"
+        "I'll search real reviews and give you my opinion!\n\n"
+        "Powered by Gemini AI ✨"
+    )
+    await update.message.reply_text(msg, parse_mode='Markdown')
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Smart message handler"""
+    user_message = update.message.text.strip()
+    user_name = update.effective_user.first_name
+    
+    logger.info(f"📨 {user_name}: '{user_message}'")
+    
+    # Send typing indicator
+    await update.message.chat.send_action(action="typing")
+    
+    # Show thinking message for longer responses
+    thinking = await update.message.reply_text("🤔 *thinking...*")
+    
+    try:
+        # Get Gemini's response (it will decide if it's a hotel search or chat)
+        gemini_response = await get_gemini_response(user_message, user_name)
+        
+        # Check if Gemini wants to search for a hotel
+        if gemini_response.startswith("SEARCHING:"):
+            hotel_name = gemini_response.replace("SEARCHING:", "").strip()
+            await thinking.edit_text(f"🔍 Looking up *{hotel_name}*...")
+            
+            # Get hotel analysis
+            result = await analyze_hotel(hotel_name)
+            
+            await thinking.delete()
+            await update.message.reply_text(result, parse_mode='Markdown')
+        else:
+            # Just casual chat
+            await thinking.delete()
+            await update.message.reply_text(gemini_response)
+            
+    except Exception as e:
+        logger.error(f"❌ Error: {e}")
+        await thinking.edit_text("😅 My brain had a little hiccup! Can you try again?")
+
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Log errors"""
+    logger.error(f"Update {update} caused error {context.error}")
+
+# ============================================================================
+# MAIN
+# ============================================================================
+def main():
+    """Start the bot"""
+    logger.info("🚀 Starting Gemini-Powered Hotel Bot...")
+    
+    if not gemini_model:
+        logger.warning("⚠️ Gemini not available - bot will have limited functionality")
+    
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_error_handler(error_handler)
+    
+    logger.info("✅ Bot is running with Gemini brain! 🧠")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
